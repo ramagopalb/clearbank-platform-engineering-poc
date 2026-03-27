@@ -1,0 +1,197 @@
+---
+# Prometheus Alert Rules — ClearBank Financial Services
+# Covers: Payment transaction monitoring, SLO burn-rate alerts, security events
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: clearbank-financial-alerts
+  namespace: monitoring
+  labels:
+    prometheus: kube-prometheus
+    role: alert-rules
+    compliance: pci-dss
+spec:
+  groups:
+    # ── Payment Transaction Alerts ───────────────────────────────────────────
+    - name: payment_transactions
+      interval: 15s
+      rules:
+        - alert: PaymentTransactionThroughputLow
+          expr: |
+            rate(payment_transactions_total{status="success"}[5m]) < 800
+          for: 2m
+          labels:
+            severity: warning
+            team: platform
+            compliance: pci-dss
+          annotations:
+            summary: "Payment transaction throughput below SLO"
+            description: "Payment throughput is {{ $value | humanize }} TPS (SLO: 1000 TPS). Pod: {{ $labels.pod }}"
+            runbook_url: "https://runbooks.clearbank-platform.internal/payment-throughput"
+
+        - alert: PaymentTransactionThroughputCritical
+          expr: |
+            rate(payment_transactions_total{status="success"}[5m]) < 500
+          for: 1m
+          labels:
+            severity: critical
+            team: platform
+            pagerduty: "true"
+            compliance: pci-dss
+          annotations:
+            summary: "CRITICAL: Payment transaction throughput severely degraded"
+            description: "Payment throughput is {{ $value | humanize }} TPS. Immediate action required. Pod: {{ $labels.pod }}"
+            runbook_url: "https://runbooks.clearbank-platform.internal/payment-critical"
+
+        - alert: PaymentErrorRateHigh
+          expr: |
+            (
+              rate(payment_transactions_total{status="failed"}[5m]) /
+              rate(payment_transactions_total[5m])
+            ) > 0.01
+          for: 1m
+          labels:
+            severity: critical
+            team: platform
+            pagerduty: "true"
+            compliance: pci-dss
+          annotations:
+            summary: "Payment error rate exceeds 1% SLO threshold"
+            description: "Payment error rate is {{ $value | humanizePercentage }}. SLO breach. Service: {{ $labels.service }}"
+            runbook_url: "https://runbooks.clearbank-platform.internal/payment-errors"
+
+        - alert: PaymentLatencyP99High
+          expr: |
+            histogram_quantile(0.99, rate(payment_request_duration_seconds_bucket[5m])) > 0.5
+          for: 3m
+          labels:
+            severity: warning
+            team: platform
+          annotations:
+            summary: "Payment API p99 latency exceeds 500ms"
+            description: "p99 latency is {{ $value | humanizeDuration }}. Service: {{ $labels.service }}"
+
+    # ── SLO Burn-Rate Alerts (Multi-Window) ───────────────────────────────────
+    - name: slo_burn_rate
+      rules:
+        - alert: SLOBurnRateFast
+          expr: |
+            (
+              rate(payment_transactions_total{status="failed"}[1h]) /
+              rate(payment_transactions_total[1h])
+            ) > (14.4 * 0.001)
+          for: 2m
+          labels:
+            severity: critical
+            team: platform
+            pagerduty: "true"
+          annotations:
+            summary: "Fast SLO burn rate — 14.4x budget consumption"
+            description: "Burning through 1h error budget 14.4x faster than allowed. Current rate: {{ $value | humanizePercentage }}"
+
+        - alert: SLOBurnRateSlow
+          expr: |
+            (
+              rate(payment_transactions_total{status="failed"}[6h]) /
+              rate(payment_transactions_total[6h])
+            ) > (6 * 0.001)
+          for: 15m
+          labels:
+            severity: warning
+            team: platform
+          annotations:
+            summary: "Slow SLO burn rate — 6x budget consumption over 6h"
+            description: "Burning through 6h error budget 6x faster than allowed. Current rate: {{ $value | humanizePercentage }}"
+
+    # ── Platform Infrastructure Alerts ───────────────────────────────────────
+    - name: platform_infrastructure
+      rules:
+        - alert: AKSNodeNotReady
+          expr: |
+            kube_node_status_condition{condition="Ready", status="true"} == 0
+          for: 5m
+          labels:
+            severity: critical
+            team: platform
+            pagerduty: "true"
+          annotations:
+            summary: "AKS node not ready: {{ $labels.node }}"
+            description: "Node {{ $labels.node }} has been NotReady for 5 minutes."
+
+        - alert: FinancialNodePoolPressure
+          expr: |
+            (
+              kube_node_status_allocatable{resource="memory", unit="byte", node=~"financial.*"} -
+              kube_node_status_capacity{resource="memory", unit="byte", node=~"financial.*"}
+            ) / kube_node_status_capacity{resource="memory", unit="byte", node=~"financial.*"} > 0.85
+          for: 10m
+          labels:
+            severity: warning
+            team: platform
+          annotations:
+            summary: "Financial node pool memory pressure > 85%"
+            description: "Node {{ $labels.node }} memory utilisation is {{ $value | humanizePercentage }}"
+
+        - alert: PersistentVolumeFillingUp
+          expr: |
+            kubelet_volume_stats_available_bytes /
+            kubelet_volume_stats_capacity_bytes < 0.15
+          for: 5m
+          labels:
+            severity: warning
+            team: platform
+          annotations:
+            summary: "PVC {{ $labels.persistentvolumeclaim }} is filling up"
+            description: "Only {{ $value | humanizePercentage }} space remaining on {{ $labels.persistentvolumeclaim }}"
+
+    # ── Security & Compliance Alerts (PCI-DSS) ────────────────────────────────
+    - name: security_compliance
+      rules:
+        - alert: PrivilegedContainerDetected
+          expr: |
+            count(kube_pod_container_info{container_id!=""} * on(pod, namespace) group_left
+            kube_pod_spec_containers_security_context_privileged{privileged="true"}) > 0
+          for: 1m
+          labels:
+            severity: critical
+            team: security
+            pagerduty: "true"
+            compliance: pci-dss
+          annotations:
+            summary: "SECURITY: Privileged container detected (PCI-DSS violation)"
+            description: "Privileged container running in namespace {{ $labels.namespace }}. Immediate investigation required."
+
+        - alert: KeyVaultSecretAccessAnomaly
+          expr: |
+            increase(keyvault_secret_get_requests_total[5m]) > 100
+          for: 2m
+          labels:
+            severity: warning
+            team: security
+            compliance: pci-dss
+          annotations:
+            summary: "Unusual Key Vault secret access rate detected"
+            description: "{{ $value }} Key Vault reads in 5 minutes. Possible secret scanning or misconfiguration."
+
+        - alert: CertificateExpiringSoon
+          expr: |
+            (ssl_certificate_expiry_seconds - time()) / 86400 < 30
+          for: 1h
+          labels:
+            severity: warning
+            team: platform
+          annotations:
+            summary: "TLS certificate expiring in < 30 days"
+            description: "Certificate for {{ $labels.cn }} expires in {{ $value | humanizeDuration }}"
+
+        - alert: CertificateExpiryCritical
+          expr: |
+            (ssl_certificate_expiry_seconds - time()) / 86400 < 7
+          for: 1m
+          labels:
+            severity: critical
+            team: platform
+            pagerduty: "true"
+          annotations:
+            summary: "CRITICAL: TLS certificate expiring in < 7 days"
+            description: "Certificate for {{ $labels.cn }} expires in {{ $value | humanizeDuration }}"

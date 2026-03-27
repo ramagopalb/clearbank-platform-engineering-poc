@@ -1,0 +1,245 @@
+---
+# OPA/Gatekeeper Constraint Template: Require Non-Root Containers (PCI-DSS)
+apiVersion: templates.gatekeeper.sh/v1
+kind: ConstraintTemplate
+metadata:
+  name: k8srequirenonroot
+  annotations:
+    description: "PCI-DSS Req 2: Containers must not run as root"
+    compliance: "pci-dss"
+spec:
+  crd:
+    spec:
+      names:
+        kind: K8sRequireNonRoot
+  targets:
+    - target: admission.k8s.gatekeeper.sh
+      rego: |
+        package k8srequirenonroot
+
+        violation[{"msg": msg}] {
+          container := input.review.object.spec.containers[_]
+          not container.securityContext.runAsNonRoot
+          msg := sprintf("Container '%v' must set securityContext.runAsNonRoot=true (PCI-DSS Req 2)", [container.name])
+        }
+
+        violation[{"msg": msg}] {
+          container := input.review.object.spec.containers[_]
+          container.securityContext.runAsUser == 0
+          msg := sprintf("Container '%v' must not run as UID 0 (root) (PCI-DSS Req 2)", [container.name])
+        }
+
+---
+# Constraint: Enforce non-root on financial-services namespace
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: K8sRequireNonRoot
+metadata:
+  name: require-non-root-financial
+  annotations:
+    compliance: "pci-dss"
+spec:
+  match:
+    namespaces: ["financial-services", "payment-processing"]
+    kinds:
+      - apiGroups: [""]
+        kinds: ["Pod"]
+
+---
+# OPA/Gatekeeper Constraint Template: Require Read-Only Root Filesystem (PCI-DSS)
+apiVersion: templates.gatekeeper.sh/v1
+kind: ConstraintTemplate
+metadata:
+  name: k8sreadonlyrootfilesystem
+  annotations:
+    description: "PCI-DSS Req 2: Root filesystem must be read-only"
+    compliance: "pci-dss"
+spec:
+  crd:
+    spec:
+      names:
+        kind: K8sReadOnlyRootFilesystem
+  targets:
+    - target: admission.k8s.gatekeeper.sh
+      rego: |
+        package k8sreadonlyrootfilesystem
+
+        violation[{"msg": msg}] {
+          container := input.review.object.spec.containers[_]
+          not container.securityContext.readOnlyRootFilesystem
+          msg := sprintf("Container '%v' must set readOnlyRootFilesystem=true (PCI-DSS Req 2)", [container.name])
+        }
+
+---
+# Constraint: Enforce read-only filesystem on financial namespaces
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: K8sReadOnlyRootFilesystem
+metadata:
+  name: readonly-fs-financial
+spec:
+  match:
+    namespaces: ["financial-services", "payment-processing"]
+    kinds:
+      - apiGroups: [""]
+        kinds: ["Pod"]
+
+---
+# OPA/Gatekeeper Constraint Template: Block Privileged Containers (PCI-DSS)
+apiVersion: templates.gatekeeper.sh/v1
+kind: ConstraintTemplate
+metadata:
+  name: k8snoprivileged
+  annotations:
+    description: "PCI-DSS Req 6: No privileged containers in payment namespaces"
+    compliance: "pci-dss"
+spec:
+  crd:
+    spec:
+      names:
+        kind: K8sNoPrivileged
+  targets:
+    - target: admission.k8s.gatekeeper.sh
+      rego: |
+        package k8snoprivileged
+
+        violation[{"msg": msg}] {
+          container := input.review.object.spec.containers[_]
+          container.securityContext.privileged
+          msg := sprintf("Container '%v' must not be privileged (PCI-DSS Req 6)", [container.name])
+        }
+
+        violation[{"msg": msg}] {
+          container := input.review.object.spec.containers[_]
+          container.securityContext.allowPrivilegeEscalation
+          msg := sprintf("Container '%v' must not allow privilege escalation (PCI-DSS Req 6)", [container.name])
+        }
+
+---
+# Constraint: Block privileged containers cluster-wide
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: K8sNoPrivileged
+metadata:
+  name: no-privileged-containers
+spec:
+  match:
+    kinds:
+      - apiGroups: [""]
+        kinds: ["Pod"]
+    excludedNamespaces: ["kube-system", "gatekeeper-system"]
+
+---
+# OPA/Gatekeeper Constraint Template: Require Approved Image Registry (PCI-DSS)
+apiVersion: templates.gatekeeper.sh/v1
+kind: ConstraintTemplate
+metadata:
+  name: k8sallowedimageregistries
+  annotations:
+    description: "PCI-DSS Req 6: Only images from approved registries"
+    compliance: "pci-dss"
+spec:
+  crd:
+    spec:
+      names:
+        kind: K8sAllowedImageRegistries
+      validation:
+        openAPIV3Schema:
+          type: object
+          properties:
+            registries:
+              type: array
+              items:
+                type: string
+  targets:
+    - target: admission.k8s.gatekeeper.sh
+      rego: |
+        package k8sallowedimageregistries
+
+        violation[{"msg": msg}] {
+          container := input.review.object.spec.containers[_]
+          image := container.image
+          not any_registry_allowed(image, input.parameters.registries)
+          msg := sprintf("Container '%v' image '%v' is not from an approved registry (PCI-DSS Req 6)", [container.name, image])
+        }
+
+        any_registry_allowed(image, registries) {
+          registry := registries[_]
+          startswith(image, registry)
+        }
+
+---
+# Constraint: Only allow images from ClearBank's ACR
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: K8sAllowedImageRegistries
+metadata:
+  name: approved-registries
+spec:
+  match:
+    namespaces: ["financial-services", "payment-processing"]
+    kinds:
+      - apiGroups: [""]
+        kinds: ["Pod"]
+  parameters:
+    registries:
+      - "saclearbankacrprod.azurecr.io/"
+      - "mcr.microsoft.com/"
+
+---
+# Network Policy: Isolate financial-services namespace (PCI-DSS Req 1)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: financial-services-isolation
+  namespace: financial-services
+  annotations:
+    compliance: "pci-dss"
+    description: "PCI-DSS Req 1: Network segmentation for payment processing"
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Allow traffic from API gateway only
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: api-gateway
+      ports:
+        - port: 8080
+          protocol: TCP
+    # Allow Prometheus scraping
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - port: 9090
+          protocol: TCP
+  egress:
+    # Allow DNS
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - port: 53
+          protocol: UDP
+    # Allow Azure Key Vault (Private Endpoint)
+    - to:
+        - ipBlock:
+            cidr: 10.2.0.0/24  # Private endpoints subnet
+      ports:
+        - port: 443
+          protocol: TCP
+    # Allow Azure Service Bus
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+      ports:
+        - port: 5671
+          protocol: TCP
+        - port: 443
+          protocol: TCP
